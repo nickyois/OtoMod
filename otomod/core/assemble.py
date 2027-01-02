@@ -55,6 +55,12 @@ def guess_kinds(S, log=print):
     return split_parts(S, o, bone_groups, log)
 
 
+def _look_up(table, x, y, block=30000):
+    """values of a 2D table at many points; cv2.remap takes fewer than 32767 rows at a time, so long lists go in blocks"""
+    x, y = np.asarray(x, 'f4')[:, None], np.asarray(y, 'f4')[:, None]
+    return np.concatenate([cv2.remap(table, x[i:i + block], y[i:i + block], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)[:, 0] for i in range(0, max(len(x), 1), block)])
+
+
 class Assembly:
     def __init__(s, S, C, R, kind, settings=None, log=print):
         s.S, s.C, s.R, s.kind, s.log = S, C, R, kind, log; s.a = {**DEFAULTS, **(settings or {})}; s.ar, s.depth, s.jn = bone_groups(S); s.O = []; s.k = R.H / 1.318
@@ -451,6 +457,8 @@ class Assembly:
         d, i = cKDTree(C).query(X[u], 64, distance_upper_bound=.014 * k); ok = np.isfinite(d); i = np.where(ok, i, 0); o = C[i] - X[u][:, None]; h = (o * NX[u][:, None]).sum(-1); near = ok & (np.linalg.norm(o - h[..., None] * NX[u][:, None], axis=-1) < .005 * k) & (IC[i] != IV[u][:, None])
         # which island is worn underneath is decided once for each pair, by the majority of places
         T = np.zeros((first, first)); a = np.repeat(IV[u][:, None], i.shape[1], 1); np.add.at(T, (a[near], IC[i][near]), np.sign(h[near])); under = T - T.T > 20
+        # two pieces that lie flush, such as skin showing through the pattern of a sleeve, are one surface; pushing one of them in would only fold it
+        N, M = np.zeros((first, first)), np.zeros((first, first)); np.add.at(N, (a[near], IC[i][near]), 1); np.add.at(M, (a[near], IC[i][near]), np.abs(h[near])); under &= M + M.T > .00025 * k * (N + N.T)
         w = near & under[a, IC[i]]; gap = np.where(w, h, 9.).min(1); push = np.zeros(len(X)); push[u] = np.where(w.any(1), np.clip(.006 * k - gap, 0, .014 * k), 0)
         if not push.any(): return
         j = cKDTree(X).query(X, 16)[1]; same = (IV[j] == IV[:, None]) & ((NX[j] * NX[:, None]).sum(-1) > .3); push = np.maximum(push, (push[j] * same).max(1) * .8) * use * sm(.12, .40, along / reach); c = 0
@@ -510,7 +518,7 @@ class Assembly:
             if lift.max() <= 0: break
             lift = cv2.GaussianBlur(cv2.dilate(lift.astype('f4'), np.ones((5, 5))), (0, 0), 1.6)
             for n in hair:
-                Q = s.Q[n]; d = Q - c; r = np.linalg.norm(d, axis=1); x = (np.degrees(np.arctan2(d[:, 0], d[:, 2])) + 90) / step; y = (np.degrees(np.arcsin(np.clip(d[:, 1] / np.maximum(r, 1e-6), -1, 1))) + 20) / step; w = cv2.remap(lift, x.astype('f4')[:, None], y.astype('f4')[:, None], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)[:, 0] * (np.abs(x - az.shape[1] / 2) < az.shape[1] / 2 + 3) * (y > -4) * sm(.05 * k, .08 * k, r) * (1 - sm(.17 * k, .24 * k, r)); most = max(most, float(w.max(initial=0))); Q += d / np.maximum(r, 1e-6)[:, None] * (w * s.a['forehead'])[:, None]
+                Q = s.Q[n]; d = Q - c; r = np.linalg.norm(d, axis=1); x = (np.degrees(np.arctan2(d[:, 0], d[:, 2])) + 90) / step; y = (np.degrees(np.arcsin(np.clip(d[:, 1] / np.maximum(r, 1e-6), -1, 1))) + 20) / step; w = _look_up(lift, x, y) * (np.abs(x - az.shape[1] / 2) < az.shape[1] / 2 + 3) * (y > -4) * sm(.05 * k, .08 * k, r) * (1 - sm(.17 * k, .24 * k, r)); most = max(most, float(w.max(initial=0))); Q += d / np.maximum(r, 1e-6)[:, None] * (w * s.a['forehead'])[:, None]
         if most > .001 * k: s.log(f"Hair raised by up to {most * 1000:.0f} mm where it dipped below the game's face")
         # slits: places on the forehead or temples without hair that the open face does not reach
         d, r = directions(700000); near = cKDTree(d).query(v)[0].reshape(az.shape) < np.radians(1.0); bare = (~near & np.isfinite(face) & (el > -8)).astype('u1'); core = cv2.erode(bare, np.ones((5, 5), 'u1'), borderValue=1); n, lab, st, _ = cv2.connectedComponentsWithStats(core, connectivity=4)

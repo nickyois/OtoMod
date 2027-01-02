@@ -136,8 +136,31 @@ def level_shoulders(s):
     f = {n: s.S.parts[n]['F'] for n in parts}; new = np.concatenate([sample_points(s.Q[n], f[n], 150000)[0] for n in parts]); old = np.concatenate([sample_points(s.S.parts[n]['P'].astype(float), f[n], 150000)[0] for n in parts]); g = T['shoulder'][0] / src[0]; a, b = top(new, x, 9., .006 * k), top(old, x / g, 9., .006 * k / g); want = a[0] + (b - b[0]) * s.sk; d = np.clip(want - a, -.06 * k, 0); ok = np.isfinite(d)
     if ok.sum() < 6 or np.nanmin(d) > -.01 * k: return
     d = gaussian_filter(np.interp(x, x[ok], d[ok]), 1.2, mode='nearest'); a = np.interp(x, x[ok], a[ok])
+    before = {n: s.Q[n].copy() for n in parts}
     for n in parts: Q = s.Q[n]; ax = np.abs(Q[:, 0]); h = np.interp(ax, x, a); Q[:, 1] += np.interp(ax, x, d) * sm(h - .20 * k, h - .01 * k, Q[:, 1]) * (1 - sm(x[-1], x[-1] + .10 * k, ax)) * (1 - np.clip(_groups(s, s.D[n])[1] * 2, 0, 1))
     s.log(f"Shoulder line lowered by up to {-d.min() * 1000:.0f} mm to the slope of the model's own")
+    unfold(s, before)
+
+
+def _folds(P, F, pairs):
+    n = unit(np.cross(P[F[:, 1]] - P[F[:, 0]], P[F[:, 2]] - P[F[:, 0]])); return (n[pairs[:, 0]] * n[pairs[:, 1]]).sum(1)
+
+
+def unfold(s, before, rounds=12):
+    """a move that changes from place to place can fold long thin triangles over each other, which shows as dark slits. Around such places all pieces move more evenly, until the surface lies as flat as it was"""
+    k = s.k; parts = list(before); cut = np.cumsum([len(before[n]) for n in parts]); P0 = np.concatenate([before[n] for n in parts]); Q = np.concatenate([s.Q[n] for n in parts]); F = np.concatenate([s.S.parts[n]['F'] + c for n, c in zip(parts, np.r_[0, cut[:-1]])]); w = weld(P0)
+    e = np.sort(w[F][:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), 1); t = np.repeat(np.arange(len(F)), 3); o = np.lexsort(e.T); e, t = e[o], t[o]; same = (e[1:] == e[:-1]).all(1) & (e[1:, 0] != e[1:, 1]); pairs = np.c_[t[:-1][same], t[1:][same]]; flat = _folds(P0, F, pairs); pairs = pairs[flat > .6]
+    move = Q - P0; tree = None; first = 0
+    for i in range(rounds):
+        bad = pairs[_folds(P0 + move, F, pairs) < .3]; first = first or len(bad)
+        if not len(bad): break
+        tree = tree or cKDTree(P0); spots = cKDTree(P0[np.unique(F[bad])]); d = spots.query(P0, distance_upper_bound=.05 * k)[0]; u = np.where(np.isfinite(d))[0]; f = (1 - sm(.015 * k, .05 * k, d[u]))[:, None]; new = np.empty((len(u), 3))
+        for c in np.array_split(np.arange(len(u)), len(u) // 4000 + 1):
+            q, j = tree.query(P0[u[c]], 96, distance_upper_bound=.03 * k); ok = np.isfinite(q); g = np.exp(-(np.where(ok, q, 9) / (.015 * k)) ** 2); new[c] = (move[np.where(ok, j, 0)] * g[..., None]).sum(1) / g.sum(1, keepdims=True)
+        move[u] += (new - move[u]) * f
+    if not first: return
+    for n, q in zip(parts, np.split(P0 + move, cut[:-1])): s.Q[n] = q
+    s.log(f'{first} folded places on the shoulders smoothed, {len(pairs[_folds(P0 + move, F, pairs) < .3])} left')
 
 
 def bend(s, ref):

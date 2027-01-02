@@ -259,10 +259,10 @@ def example_skin_color(C, base_face=None):
 
 def source_skin_color(S, kind):
     """the model's skin color: the most common skin tone on arms and legs"""
-    limb_bones = A([a.replace('helper_', '') in ('hand', 'upper_arm', 'forearm', 'thigh', 'calf') or a[:-1] in ('thumb', 'index', 'middle', 'ring', 'pinky') for a, _ in S.meaning]); c, limbs = [], []
+    limb_bones = A([a.replace('helper_', '') in ('hand', 'upper_arm', 'forearm', 'thigh', 'calf') or a[:-1] in ('thumb', 'index', 'middle', 'ring', 'pinky') for a, _ in S.meaning]); c, limbs, hands = [], [], []; fingers = A([a == 'hand' or a[:-1] in ('thumb', 'index', 'middle', 'ring', 'pinky') for a, _ in S.meaning])
     for b, j in zip(S.parts, kind):
         if j != 'body' or b['image'] is None or not len(b['F']): continue
-        q = sample(np.asarray(S.image[b['image']]), b['UV'][b['F']].mean(1)).astype(int); c.append(q[looks_like_skin(q, True) & (q[:, 0] > (70 if DARK[0] else 170))]); q = q[b['B'][b['F']][:, :, limb_bones].sum(2).mean(1) > .5]; limbs.append(q)
+        q = sample(np.asarray(S.image[b['image']]), b['UV'][b['F']].mean(1)).astype(int); c.append(q[looks_like_skin(q, True) & (q[:, 0] > (70 if DARK[0] else 170))]); w = b['B'][b['F']]; hands.append(q[w[:, :, fingers].sum(2).mean(1) > .5]); q = q[w[:, :, limb_bones].sum(2).mean(1) > .5]; limbs.append(q)
     c = np.concatenate(c) if c else np.zeros((0, 3), int)
     c = _most_common(c) if len(c) >= 40 else np.zeros((0, 3))
     # reddish skin half fails the standard test: use the warm color if it covers clearly more of the arms and legs
@@ -270,6 +270,11 @@ def source_skin_color(S, kind):
     if len(q) > 400 and warm.mean() > .35:
         w = _most_common(q[warm]); near = lambda x: (np.abs(q - x).max(1) < 16).mean()
         if len(c) != 3 or near(w) > 2 * near(c): return w
+    # cream cloth or pale gold can outnumber the skin; a color that the hands do not have at all gives way to the skin tone they do have
+    q = np.concatenate(hands) if hands else np.zeros((0, 3), int); bare = q[looks_like_skin(q) & (q[:, 0] > 170)]
+    if len(c) == 3 and len(bare) > max(200, .25 * len(q)) and (np.abs(q - c).max(1) < 16).mean() < .02:
+        w = _most_common(bare)
+        if (np.abs(q - w).max(1) < 16).mean() > .15: return w
     return c if len(c) == 3 else None
 
 

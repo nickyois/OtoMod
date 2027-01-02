@@ -210,7 +210,7 @@ class Source:
         # the bind pose is usually straight; the node pose may be a bent animation pose
         s.bound = V is not None and score[1] < score[0] + .02
         if s.bound: s.pos = A([V[k][:3, 3] for k in s.ix]); log("Using the model's original pose (bind pose)")
-        s._parts(W, log); s._plain_colors(log); s._layers(log); s._clear(log); s._upright(log); s._mend(log)
+        s._parts(W, log); s._plain_colors(log); s._layers(log); s._painted_lines(log); s._clear(log); s._upright(log); s._mend(log)
         twins = {}   # images with identical content are shared
         for i, g in enumerate(s.image):
             if g is not None: twins[i] = next((k for k in range(i) if s.image[k] is not None and s.image[k].size == g.size and s.image[k].tobytes() == g.tobytes()), i)
@@ -398,18 +398,83 @@ class Source:
             if (al < 5).mean() < .05 or solid.mean() < .05: continue
             for k in {x['image'] for x in s.parts} - {i, None}:
                 q = s.image[k]
-                if q is None or q.size != im.size: continue
+                if q is None or q.size != im.size or s.see_through(k) and np.asarray(s.alpha[k])[al < 5].mean() < 128: continue   # a layer that is clear there itself has nothing to show
                 d = np.abs(np.asarray(q).astype(int) - c)[solid].mean()
                 if d < 14 and (best is None or d < best[0]): best = (d, k)
             if best: s.image[i] = Image.composite(im, s.image[best[1]], s.alpha[i]); s.alpha.pop(i); log(f'{b["name"]}: see-through parts of the skin layer filled with the cloth under it')
 
+    def _body_size(s):
+        """height of the skeleton in the units of the file; a ground or an effect bone far away does not count"""
+        body = [i for i, (a, _) in enumerate(s.meaning) if a in CORE_BONES]; return 1.2 * np.ptp(s.pos[body], axis=0).max() if len(body) > 3 else max(np.ptp(b['P'], axis=0).max() for b in s.parts)
+
+    def _painted_lines(s, log):
+        """a see-through copy of a cloth that only carries thin lines is painted into the picture of that cloth; as solid triangles it would cover the cloth with blocks"""
+        from .texture import raster
+        flat = lambda b: np.cross(b['P'][b['F'][:, 1]] - b['P'][b['F'][:, 0]], b['P'][b['F'][:, 2]] - b['P'][b['F'][:, 0]]); size = s._body_size()
+        for b in list(s.parts):
+            i = b['image']
+            if i is None or not b['blended'] or not s.see_through(i) or len(b['F']) < 20: continue
+            a = np.asarray(s.alpha[i]); n = flat(b); area = np.linalg.norm(n, axis=1); u = b['UV'][b['F']].mean(1) % 1; h, w = a.shape
+            if (a > 24).mean() > .15: continue
+            for c in s.parts:
+                j = c['image']
+                if c is b or j is None or s.image[j] is None or not len(c['F']) or sum(x['image'] == j for x in s.parts) > 1: continue
+                near, k = cKDTree(c['P'][c['F']].mean(1)).query(b['P'][b['F']].mean(1)); fit = (near < .004 * size) & ((n * flat(c)[k]).sum(1) > 0)
+                if area[fit].sum() < .97 * area.sum(): continue
+                f, g = b['F'][fit], c['F'][k[fit]]; corner = np.linalg.norm(c['P'][g][:, :, None] - b['P'][f][:, None], axis=3).argmin(2); z = max(s.image[j].size); place = np.take_along_axis(b['UV'][f], corner[:, :, None], 1).reshape(-1, 2)
+                at, on = raster(c['UV'][g].reshape(-1, 2), np.arange(3 * len(g)).reshape(-1, 3), z, place); x, y = (at[..., 0] % 1 * (w - 1)).round().astype(int), (at[..., 1] % 1 * (h - 1)).round().astype(int); m = (a[y, x] / 255 * on)[..., None]
+                s.image.append(Image.fromarray((np.asarray(s.image[j].resize((z, z))) * (1 - m) + np.asarray(s.image[i].resize((w, h)))[y, x] * m).round().astype('u1'))); new = len(s.image) - 1; c['image'] = new
+                if s.see_through(j): s.alpha[new] = Image.fromarray(np.maximum(np.asarray(s.alpha[j].resize((z, z))), (m[..., 0] * 255).astype('u1')))
+                s.parts = [x for x in s.parts if x is not b]; log(f'{b["name"]}: see-through layer with thin lines painted onto {c["name"]}'); break
+
     def _clear(s, log):
         """triangles that lie completely in the clear part of a see-through texture are invisible in the model, but the game would draw them solid"""
-        w = A([[1, 1, 1], [4, 1, 1], [1, 4, 1], [1, 1, 4], [2, 2, 0], [0, 2, 2], [2, 0, 2]], float); w /= w.sum(1, keepdims=True)
+        w = A([[1, 1, 1], [4, 1, 1], [1, 4, 1], [1, 1, 4], [2, 2, 0], [0, 2, 2], [2, 0, 2]], float); w /= w.sum(1, keepdims=True); soft = []
         for b in s.parts:
             if b['image'] is None or not b['blended'] or not s.see_through(b['image']) or not len(b['F']): continue
-            a = np.asarray(s.alpha[b['image']]); u = np.einsum('kc,ncd->nkd', w, b['UV'][b['F']]) % 1; v = a[(u[..., 1] * (a.shape[0] - 1)).astype(int), (u[..., 0] * (a.shape[1] - 1)).astype(int)].max(1); keep = v > 24
+            a = np.asarray(s.alpha[b['image']]); u = np.einsum('kc,ncd->nkd', w, b['UV'][b['F']]) % 1; at = (u[..., 1] * (a.shape[0] - 1)).astype(int), (u[..., 0] * (a.shape[1] - 1)).astype(int); q = a[at]; v = q.max(1); keep = v > 24
+            if not keep.all() and s._fades(b, q.astype(int), np.asarray(s.image[b['image']])[at] if s.image[b['image']].size == a.shape[::-1] else None):   # cutting a soft fade along its triangles would leave a ragged edge
+                log(f'{b["name"]}: fades out towards its edge; the game cannot show that, so it stays solid up to where it is completely clear')
+                if b['UV'].min() > -.08 and b['UV'].max() < 1.08: b['UV'] = np.clip(b['UV'], .002, .998)   # a picture that ends at its border, not a repeating one
+                soft.append((b, b['P'], s._alpha_at(b)))
+                continue
             if not keep.all(): log(f'{b["name"]}: {(~keep).sum()} invisible triangles left out'); b['F'] = b['F'][keep]
+        size = s._body_size()
+        for b, p, a in soft:   # the two sides of one cloth end at the same line
+            a = a.copy()
+            for c, o, e in soft:
+                if c is not b: d, k = cKDTree(o).query(p); a = np.where(d < .01 * size, np.maximum(a, e[k]), a)
+            s._cut(b, a - 6)
+
+    def _alpha_at(s, b):
+        """smoothed alpha at the vertices; vertices at one place share one value, so both sides of a texture seam are cut alike"""
+        from scipy.ndimage import gaussian_filter
+        a = np.asarray(s.alpha[b['image']]).astype('f4'); a = gaussian_filter(a, max(a.shape) * .006); u = b['UV'] % 1; v = a[(u[:, 1] * (a.shape[0] - 1)).astype(int), (u[:, 0] * (a.shape[1] - 1)).astype(int)]
+        _, i = np.unique(b['P'].round(5), axis=0, return_inverse=True); i = i.ravel(); m = np.zeros(i.max() + 1); np.maximum.at(m, i, v); return m[i]
+
+    def _cut(s, b, v):
+        """cut a part along the line v = 0 and keep the side where v is positive; triangles on the line are divided, which gives a smooth edge"""
+        F = b['F']; up = v[F] > 0; n = up.sum(1); out = [F[n == 3]]; size = len(b['P']); made = {}; pairs = []
+        def between(i, j):
+            k = (min(i, j), max(i, j))
+            if k not in made: made[k] = size + len(pairs); pairs.append(k)
+            return made[k]
+        new = []
+        for f, q in zip(F[(n == 1) | (n == 2)], up[(n == 1) | (n == 2)]):
+            k = int(np.where(q if q.sum() == 1 else ~q)[0][0]); x, y, z = int(f[k]), int(f[(k + 1) % 3]), int(f[(k + 2) % 3]); xy, xz = between(x, y), between(x, z)
+            new += [(x, xy, xz)] if q.sum() == 1 else [(xy, y, z), (xy, z, xz)]
+        if pairs:
+            i, j = np.array(pairs).T; t = (v[i] / (v[i] - v[j]))[:, None]
+            for k, x in b.items():
+                if isinstance(x, np.ndarray) and k != 'F' and x.ndim and len(x) == size and x.dtype.kind == 'f': b[k] = np.concatenate([x, (x[i] * (1 - t) + x[j] * t).astype(x.dtype)])
+            out.append(np.array(new, F.dtype))
+        b['F'] = np.concatenate(out)
+
+    def _fades(s, b, a, color):
+        """a large cloth that turns see-through gradually, and whose picture is painted in the clear part too; a = alpha at some points of each triangle"""
+        if color is None or np.ptp(b['P'], axis=0).max() < .25 * s._body_size(): return False
+        t = b['P'][b['F']]; area = np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1); m = a.mean(1); soft = (m > 24) & (m < 215) & (np.ptp(a, axis=1) < 90); clear = color[a.max(1) <= 24]
+        return area[soft].sum() > .2 * area.sum() and area[a.max(1) <= 24].sum() > .05 * area.sum() and clear.mean() > 12
 
     def see_through(s, i): return s.alpha.get(i) is not None
 

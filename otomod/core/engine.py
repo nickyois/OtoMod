@@ -213,7 +213,7 @@ def _whites_back(assembly, P, F, color):
 def _stand_in_face(assembly, work):
     o = []
     for b, j in zip(assembly.S.parts, assembly.kind) if assembly else ():
-        if j == 'face' and b['image'] is not None and len(b['F']) > 400:
+        if j == 'face' and b['image'] is not None and len(b['F']) > 400 and not (b['blended'] and tk.point_colors(np.asarray(assembly.S.image[b['image']]), b['UV'][b['F']].mean(1)).mean() < 25):   # a soft shadow over the eyes would be drawn solid black
             f = os.path.join(work, f'face_{b["image"]}.png'); im = np.asarray(assembly.S.image[b['image']]).astype(float); q = np.concatenate([tk.point_colors(im, x['UV'][x['F']].mean(1)) for x, y in zip(assembly.S.parts, assembly.kind) if y == 'face' and x['image'] == b['image'] and len(x['F'])]); q = q[tk.looks_like_skin(q, True)]; r = assembly.skin[1] / np.median(q, 0) if len(q) > 40 else np.ones(3); w = (np.clip((im[..., 0] - 70) / 110, 0, 1) * np.clip((im[..., 0] - im[..., 2]) / 24, 0, 1))[..., None]; c = im * (1 + (r - 1) * w); im = c * np.minimum(1, 246 / np.maximum(c.max(-1, keepdims=True), 1)); Image.fromarray(np.clip(im, 0, 255).astype('u1')).save(f, compress_level=1); P = assembly.head(b['P']); F = b['F']; mt = A([a == 'eye' for a, _ in assembly.S.meaning]); F = F[b['B'][:, mt].sum(1)[F].mean(1) < .3] if mt.any() else F; P = _whites_back(assembly, P, F, tk.point_colors(np.asarray(assembly.S.image[b['image']]).astype(float), b['UV'][F].mean(1))); o.append(dict(P=P - [0, 0, .001], F=F, UV=b['UV'], N=normal(P, F), png=f, width=np.zeros(len(P)), shade=(.92, .74, .70)))
     return o
 
